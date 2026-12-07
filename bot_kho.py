@@ -16,7 +16,10 @@ import requests
 
 GIO_VN = timezone(timedelta(hours=7))
 # Đúng tiêu đề trong sheet kho. Bot tự tìm trang có đủ các cột này.
-COT_KHO = ["Số lượng", "Mã linh kiện / Mã chip", "Tên thiết bị", "Tình trạng", "Hình ảnh", "Vị trí", "Thuộc nhóm"]
+COT_KHO = [
+    "Số lượng", "Mã linh kiện / Mã chip", "Tên thiết bị", "Tình trạng",
+    "Hình ảnh", "Vị trí", "Thuộc nhóm", "Cụ thể",
+]
 TRANG_PHU = {
     "LichSu": ["Thời gian", "Telegram ID", "Người", "Vị trí", "Mã chip", "Tên thiết bị", "Loại", "Số lượng", "Tồn sau"],
     "NguoiDung": ["Telegram ID", "Tên", "Quyền"],
@@ -25,22 +28,28 @@ LOAI = {"L": "Lấy", "T": "Trả", "N": "Nhập"}
 SO_NUT_TOI_DA = 60
 HET_HAN_GIAY = 300
 HET_HAN_THEM = 900  # mỗi bước thêm linh kiện; đủ thời gian đi lấy link ảnh
-BUOC_THEM = ("ten", "chip", "ma", "so_luong", "nhom", "tinh_trang", "anh")
+BUOC_THEM = ("ten", "chip", "ma", "cu_the", "so_luong", "nhom", "tinh_trang", "anh")
 CAU_HOI_THEM = {
     "ten": "Tên thiết bị là gì?",
     "chip": "Mã linh kiện / mã chip? Ví dụ HC-SR04.",
     "ma": "Để ở thùng nào? Bấm mã có sẵn hoặc gõ mã mới.",
+    "cu_the": "Vị trí cụ thể trong thùng? Ví dụ: nằm trong bao bì, hộp nhỏ. Bỏ qua nếu bỏ linh kiện trực tiếp vào thùng.",
     "so_luong": "Số lượng bao nhiêu? Đồ nhỏ tính cả túi thì gõ 1.",
     "nhom": "Thuộc nhóm nào? Bấm nút hoặc gõ tên nhóm mới.",
     "tinh_trang": "Tình trạng? Gõ ghi chú nếu có hỏng, thiếu.",
     "anh": "Link hình ảnh? Dán link bắt đầu bằng http.",
 }
-BUOC_BO_QUA = {"chip", "nhom", "tinh_trang", "anh"}
+BUOC_BO_QUA = {"chip", "cu_the", "nhom", "tinh_trang", "anh"}
 QUYEN_DRIVE = "https://www.googleapis.com/auth/drive.readonly"  # bot chỉ đọc ảnh
 NUT_NHAP_MOI = "➕ Nhập mới"
+NUT_CHUA_TRA = "📋 Chưa trả"
 # Nút nằm cố định dưới khung chat, chỉ gửi cho thủ kho.
-BAN_PHIM_THU_KHO = {"keyboard": [[{"text": NUT_NHAP_MOI}]], "resize_keyboard": True, "is_persistent": True}
-DAI_TOI_DA = {"ten": 200, "chip": 100, "nhom": 100, "tinh_trang": 300, "anh": 1000}
+BAN_PHIM_THU_KHO = {
+    "keyboard": [[{"text": NUT_NHAP_MOI}], [{"text": NUT_CHUA_TRA}]],
+    "resize_keyboard": True,
+    "is_persistent": True,
+}
+DAI_TOI_DA = {"ten": 200, "chip": 100, "cu_the": 200, "nhom": 100, "tinh_trang": 300, "anh": 1000}
 MODEL_MAC_DINH = "gemini-3.5-flash-lite"
 SO_GOI_Y = 5
 ANH_TOI_DA = 10 * 1024 * 1024
@@ -81,6 +90,21 @@ def gon(s):
 
 def chuan_ma(s):
     return "".join(str(s).split()).upper()
+
+
+def ma_chip_lien_quan(ma_a, ma_b):
+    """True khi một mã dùng X cuối làm ký tự đại diện cho mã cụ thể cùng độ dài."""
+    a, b = gon(ma_a).upper(), gon(ma_b).upper()
+    if not a or not b:
+        return False
+
+    def khop(mau, cu_the):
+        match = re.fullmatch(r"(.+?)(X{2,})", mau)
+        return bool(match and len(cu_the) == len(mau)
+                    and cu_the.startswith(match.group(1))
+                    and not any(c == "X" for c in cu_the[len(match.group(1)):]))
+
+    return khop(a, b) or khop(b, a)
 
 
 def chuoi(v):
@@ -216,10 +240,12 @@ class Kho:
             if not ten:
                 continue
             ma, chip = chuan_ma(chuoi(d["Vị trí"])), chuoi(d["Mã linh kiện / Mã chip"])
+            cu_the = chuoi(d["Cụ thể"])
             ds.append({
                 "dong": so_dong, "ma": ma, "chip": chip, "ten": ten, "ton": d["Số lượng"],
                 "tinh_trang": chuoi(d["Tình trạng"]), "anh": chuoi(d["Hình ảnh"]),
-                "nhom": chuoi(d["Thuộc nhóm"]), "khoa": ma_bam(ma, chip, ten),
+                "nhom": chuoi(d["Thuộc nhóm"]), "cu_the": cu_the,
+                "khoa": ma_bam(ma, chip, ten, cu_the) if cu_the else ma_bam(ma, chip, ten),
             })
         return ds, vi_tri
 
@@ -238,6 +264,37 @@ class Kho:
             return ket_qua
 
         return self._nho_tam("nd", 60, doc)
+
+    def chua_tra(self):
+        """Tổng hợp Lấy - Trả theo từng tài khoản Telegram và từng linh kiện."""
+        dong, _ = self._doc("LichSu", TRANG_PHU["LichSu"])
+        ket_qua = {}
+        for so_dong, d in enumerate(dong, start=2):
+            loai = bo_dau(d["Loại"])
+            if loai not in ("lay", "tra"):
+                continue
+            ma_nguoi = str(d["Telegram ID"]).strip().removesuffix(".0")
+            if not ma_nguoi.isdigit():
+                raise LoiKho(f"Trang LichSu dòng {so_dong} thiếu hoặc sai Telegram ID.")
+            so_luong = so_nguyen(d["Số lượng"], None)
+            if so_luong is None:
+                raise LoiKho(f"Trang LichSu dòng {so_dong} thiếu số lượng hợp lệ.")
+            ma = chuan_ma(chuoi(d["Vị trí"]))
+            chip, ten = chuoi(d["Mã chip"]), chuoi(d["Tên thiết bị"])
+            khoa_mon = ma_bam(ma, chip, ten)
+            khoa = (int(ma_nguoi), khoa_mon)
+            muc = ket_qua.setdefault(khoa, {
+                "telegram_id": int(ma_nguoi), "ten_nguoi": chuoi(d["Người"]) or ma_nguoi,
+                "ma": ma, "chip": chip, "ten": ten, "so_luong": 0,
+            })
+            muc["so_luong"] += so_luong if loai == "lay" else -so_luong
+        return sorted(
+            (muc for muc in ket_qua.values() if muc["so_luong"] > 0),
+            key=lambda muc: (
+                muc["ten_nguoi"].casefold(), muc["telegram_id"], muc["ma"],
+                muc["chip"].casefold(), muc["ten"].casefold(),
+            ),
+        )
 
     def ghi(self, ma_nguoi, ten_nguoi, khoa, loai, so_luong):
         """Sửa tồn và thêm lịch sử trong một lần batchUpdate: cùng thành công hoặc cùng không."""
@@ -293,14 +350,17 @@ class Kho:
     def them(self, ma_nguoi, ten_nguoi, mon):
         """Thêm một linh kiện mới và ghi lịch sử trong cùng một lần batchUpdate."""
         ds, vi_tri = self._doc_linh_kien()  # đọc mới để không thêm trùng
-        khoa = ma_bam(mon["ma"], mon["chip"], mon["ten"])
+        khoa = (
+            ma_bam(mon["ma"], mon["chip"], mon["ten"], mon["cu_the"])
+            if mon["cu_the"] else ma_bam(mon["ma"], mon["chip"], mon["ten"])
+        )
         trung = [x for x in ds if x["khoa"] == khoa]
         if trung:
             raise LoiKho(f"Linh kiện này đã có ở dòng {trung[0]['dong']} của Sheet. Hãy tìm nó rồi bấm Nhập.")
         gia_tri = {
             "Số lượng": mon["so_luong"], "Mã linh kiện / Mã chip": mon["chip"], "Tên thiết bị": mon["ten"],
             "Tình trạng": mon["tinh_trang"], "Hình ảnh": mon["anh"], "Vị trí": mon["ma"],
-            "Thuộc nhóm": mon["nhom"],
+            "Thuộc nhóm": mon["nhom"], "Cụ thể": mon["cu_the"],
         }
         dong_kho = [{}] * (max(vi_tri.values()) + 1)
         for cot, i in vi_tri.items():
@@ -325,7 +385,7 @@ class Bot:
         self.ai, self.tai_tep = ai, tai_tep
         self.tai_drive = tai_drive
         self.anh_drive = {}  # ID tệp Drive -> file_id trên Telegram, để lần sau gửi ngay
-        self.cho_so_luong = {}  # người dùng -> (loại, khóa, lúc)
+        self.cho_so_luong = {}  # người dùng -> (loại, khóa, lúc, mã hủy)
         self.cho_xac_nhan = {}  # mã một lần -> (người dùng, loại, khóa, số lượng, lúc)
         self.dang_them = {}  # người dùng -> phiên thêm linh kiện mới
 
@@ -387,11 +447,16 @@ class Bot:
         if chu == "/nhom":
             self.cho_so_luong.pop(ma_nguoi, None)
             return self.cac_nhom(chat)
+        if chu in ("/chuatra", NUT_CHUA_TRA):
+            if not ho_so["thu_kho"]:
+                return self.noi(chat, "Chỉ thủ kho được xem danh sách linh kiện chưa trả.")
+            return self.bao_cao_chua_tra(chat)
         if chu.startswith("/"):
             if not ho_so["thu_kho"]:
                 return self.noi(chat, HUONG_DAN)
             return self.api("sendMessage", chat_id=chat, reply_markup=BAN_PHIM_THU_KHO,
-                            text=f"{HUONG_DAN}\nBấm {NUT_NHAP_MOI} (hoặc /them) để thêm linh kiện mới.")
+                            text=f"{HUONG_DAN}\nBấm {NUT_NHAP_MOI} (hoặc /them) để thêm linh kiện mới; "
+                                 f"bấm {NUT_CHUA_TRA} (hoặc /chuatra) để xem đồ chưa trả.")
         cho = self.cho_so_luong.get(ma_nguoi)
         if cho and re.fullmatch(r"[0-9]{1,6}", chu):
             return self.hoi_xac_nhan(chat, ma_nguoi, cho, int(chu))
@@ -445,7 +510,7 @@ class Bot:
         self.cho_so_luong.pop(ma_nguoi, None)
         self.dang_them[ma_nguoi] = {"ma_phien": secrets.token_hex(4), "buoc": BUOC_THEM[0],
                                     "mon": {}, "luc": self.dong_ho()}
-        self.noi(chat, "Thêm linh kiện mới. Gõ /huy để bỏ.")
+        self.noi(chat, "Thêm linh kiện mới. Bấm Hủy ở câu hỏi bên dưới hoặc gõ /huy để bỏ.")
         self.hoi_buoc(chat, ma_nguoi)
 
     def phien_them(self, ma_nguoi, ho_so):
@@ -471,6 +536,7 @@ class Bot:
         nut = [cac[i:i + moi_hang] for i in range(0, len(cac), moi_hang)]
         if buoc in BUOC_BO_QUA:
             nut.append([self.nut("Bỏ qua", f"tb:{ma_phien}:{buoc}")])
+        nut.append([self.nut("Hủy", f"th:{ma_phien}")])
         self.noi(chat, f"{BUOC_THEM.index(buoc) + 1}/{len(BUOC_THEM)}. {CAU_HOI_THEM[buoc]}", nut)
 
     def nhap_them(self, chat, ma_nguoi, ho_so, chu):
@@ -509,8 +575,11 @@ class Bot:
         buoc, mon = phien["buoc"], phien["mon"]
         mon[buoc] = gia_tri
         phien["luc"] = self.dong_ho()
-        if buoc == "ma":  # trùng thì báo sớm, khỏi nhập tiếp
-            khoa = ma_bam(mon["ma"], mon["chip"], mon["ten"])
+        if buoc == "cu_the":  # trùng thì báo sớm, khỏi nhập tiếp
+            khoa = (
+                ma_bam(mon["ma"], mon["chip"], mon["ten"], mon["cu_the"])
+                if mon["cu_the"] else ma_bam(mon["ma"], mon["chip"], mon["ten"])
+            )
             trung = [x for x in self.kho.linh_kien() if x["khoa"] == khoa]
             if trung:
                 del self.dang_them[ma_nguoi]
@@ -524,7 +593,8 @@ class Bot:
         ds = self.kho.linh_kien()
         la = "" if any(x["ma"] == mon["ma"] for x in ds) else " (thùng chưa có trong sheet, kiểm tra xem gõ nhầm không)"
         dong = ["Kiểm tra rồi bấm Thêm vào kho:", f"Tên: {mon['ten']}", f"Mã chip: {mon['chip'] or '(trống)'}",
-                f"Vị trí: {mon['ma']}{la}", f"Số lượng: {mon['so_luong']}", f"Nhóm: {mon['nhom'] or '(trống)'}",
+                f"Vị trí: {mon['ma']}{la}", f"Cụ thể: {mon['cu_the'] or '(trống)'}",
+                f"Số lượng: {mon['so_luong']}", f"Nhóm: {mon['nhom'] or '(trống)'}",
                 f"Tình trạng: {mon['tinh_trang'] or '(trống)'}", f"Hình ảnh: {mon['anh'] or '(trống)'}"]
         giong = [x for x in ds if bo_dau(x["ten"]) == bo_dau(mon["ten"])
                  or (mon["chip"] and gon(x["chip"]) == gon(mon["chip"]))]
@@ -566,7 +636,9 @@ class Bot:
             print("Lỗi ghi Sheet:", type(e).__name__, e)
             self.dang_them[ma_nguoi] = phien  # giữ lại để bấm thử lần nữa; ghi trùng đã được chặn
             raise LoiKho("Có lỗi khi ghi Google Sheet. Xem sheet, nếu chưa có dòng mới thì bấm Thêm vào kho lần nữa.")
-        self.noi(chat, f"Đã thêm {mon['so_luong']} x {ten_day_du(mon)}, vị trí {mon['ma']}.")
+        chi_tiet = f", cụ thể {mon['cu_the']}" if mon["cu_the"] else ""
+        self.noi(chat, f"Đã thêm {mon['so_luong']} x {ten_day_du(mon)}, "
+                       f"vị trí {mon['ma']}{chi_tiet}.")
 
     def cac_nhom(self, chat):
         dem = {}
@@ -578,17 +650,43 @@ class Bot:
         self.noi(chat, "Chọn nhóm:",
                  [[self.nut(f"{ten} ({n})", f"g:{ma_bam(ten)}")] for ten, n in sorted(dem.items())])
 
+    def bao_cao_chua_tra(self, chat):
+        ds = self.kho.chua_tra()
+        if not ds:
+            return self.noi(chat, "Hiện không có linh kiện chưa trả.")
+        theo_nguoi = {}
+        for muc in ds:
+            theo_nguoi.setdefault((muc["ten_nguoi"], muc["telegram_id"]), []).append(muc)
+        dong = ["Linh kiện chưa trả (tính Lấy - Trả theo từng tài khoản):"]
+        for (ten_nguoi, ma_nguoi), cac_mon in theo_nguoi.items():
+            dong.append(f"\n{ten_nguoi} (ID {ma_nguoi}):")
+            for mon in cac_mon:
+                ten_mon = f"{mon['chip']} {mon['ten']}".strip() or "Không rõ linh kiện"
+                dong.append(f"- {mon['ma'] or '?'} | {ten_mon}: còn {mon['so_luong']}")
+        tong = sum(muc["so_luong"] for muc in ds)
+        dong.append(f"\nTổng: {tong} đơn vị chưa trả của {len(theo_nguoi)} người.")
+        chu = "\n".join(dong)
+        for bat_dau in range(0, len(chu), 3900):
+            self.noi(chat, chu[bat_dau:bat_dau + 3900])
+
     @staticmethod
     def loc(ds, chu):
         tu, q = bo_dau(chu).split(), gon(chu)
 
         def van(x):
-            return bo_dau(f"{x['chip']} {x['ten']}")
+            return bo_dau(f"{x['chip']} {x['ten']} {x['cu_the']}")
 
         # Khớp đầu từ (10k không lẫn 110k), hoặc khớp khi bỏ gạch và dấu cách.
+        # Mã dạng ZM34XX trong kho đại diện cho các mã cụ thể như ZM3465.
+        # Tìm theo mã wildcard trước để không bị lẫn với kết quả tên/nhóm.
+        ma_lien_quan = [x for x in ds if ma_chip_lien_quan(q, x["chip"])]
+        if ma_lien_quan:
+            return ma_lien_quan
+
         thay = [x for x in ds
                 if all(any(w.startswith(t) for w in van(x).split()) for t in tu)
                 or (len(q) >= 4 and (q in gon(x["chip"]) or q in gon(x["ten"])))]
+                
         thay = thay or [x for x in ds if all(t in van(x) for t in tu)]
         return thay or [x for x in ds if all(t in bo_dau(x["nhom"]) for t in tu)]
 
@@ -606,8 +704,13 @@ class Bot:
         self.liet_ke(chat, f"Tìm thấy {len(thay)} kết quả:", thay)
 
     def liet_ke(self, chat, tieu_de, ds):
-        nut = [[self.nut(f"{x['ma'] or '?'} ({hien_so(x['ton'])}) {ten_day_du(x)}", f"i:{x['khoa']}")]
-               for x in ds[:SO_NUT_TOI_DA]]
+        nut = []
+        for x in ds[:SO_NUT_TOI_DA]:
+            cu_the = f" · {x['cu_the'][:40]}" if x["cu_the"] else ""
+            nut.append([self.nut(
+                f"{x['ma'] or '?'} ({hien_so(x['ton'])}) {ten_day_du(x)}{cu_the}",
+                f"i:{x['khoa']}",
+            )])
         if len(ds) > SO_NUT_TOI_DA:
             tieu_de += f"\n(Hiện {SO_NUT_TOI_DA}/{len(ds)}, gõ tên để lọc.)"
         self.noi(chat, tieu_de + "\nMỗi nút: vị trí (số còn) tên", nut)
@@ -624,6 +727,8 @@ class Bot:
         if lk["chip"]:
             dong.append(f"Mã chip: {lk['chip']}")
         dong.append(f"Vị trí: {lk['ma'] or 'chưa ghi'}")
+        if lk["cu_the"]:
+            dong.append(f"Cụ thể trong thùng: {lk['cu_the']}")
         dong.append(f"Còn: {'chưa ghi số lượng' if ton is None else ton}")
         if lk["tinh_trang"]:
             dong.append(f"Tình trạng: {lk['tinh_trang']}")
@@ -662,7 +767,7 @@ class Bot:
             pass
 
     def hoi_xac_nhan(self, chat, ma_nguoi, cho, so_luong):
-        loai, khoa, luc = cho
+        loai, khoa, luc, _ = cho
         if self.dong_ho() - luc > HET_HAN_GIAY:
             self.cho_so_luong.pop(ma_nguoi, None)
             raise LoiKho("Thao tác đã quá 5 phút. Hãy tìm lại.")
@@ -672,7 +777,10 @@ class Bot:
         self.cho_so_luong.pop(ma_nguoi, None)
         ma_mot_lan = secrets.token_hex(8)
         self.cho_xac_nhan[ma_mot_lan] = (ma_nguoi, loai, khoa, so_luong, self.dong_ho())
-        chu = f"{LOAI[loai]} {so_luong} x {ten_day_du(lk)}, vị trí {lk['ma'] or 'chưa ghi'}?"
+        vi_tri = lk["ma"] or "chưa ghi"
+        if lk["cu_the"]:
+            vi_tri += f", cụ thể {lk['cu_the']}"
+        chu = f"{LOAI[loai]} {so_luong} x {ten_day_du(lk)}, vị trí {vi_tri}?"
         if lk["tinh_trang"]:
             chu += f"\nLưu ý tình trạng: {lk['tinh_trang']}"
         self.noi(chat, chu,
@@ -700,8 +808,18 @@ class Bot:
             lk = self.tim_theo_khoa(khoa)
             if self.dang_them.pop(ma_nguoi, None):  # tránh số lượng gõ vào nhầm chỗ
                 self.noi(chat, "Đã bỏ việc thêm linh kiện đang dở.")
-            self.cho_so_luong[ma_nguoi] = (loai, khoa, self.dong_ho())
-            return self.noi(chat, f"Gõ số lượng cần {LOAI[loai].lower()}: {ten_day_du(lk)}.")
+            ma_huy = secrets.token_hex(4)
+            self.cho_so_luong[ma_nguoi] = (loai, khoa, self.dong_ho(), ma_huy)
+            return self.noi(
+                chat, f"Gõ số lượng cần {LOAI[loai].lower()}: {ten_day_du(lk)}.",
+                [[self.nut("Hủy", f"hc:{ma_huy}")]],
+            )
+        if lenh == "hc":
+            cho = self.cho_so_luong.get(ma_nguoi)
+            if not cho or cho[3] != phan_con:
+                raise LoiKho("Thao tác này đã kết thúc hoặc bị hủy.")
+            del self.cho_so_luong[ma_nguoi]
+            return self.noi(chat, "Đã hủy.")
         if lenh in ("ok", "no"):
             cho = self.cho_xac_nhan.get(phan_con)
             if not cho or cho[0] != ma_nguoi:
@@ -721,15 +839,22 @@ class Bot:
             except Exception as e:
                 print("Lỗi ghi Sheet:", type(e).__name__, e)
                 raise LoiKho("Có lỗi khi ghi Google Sheet. Xem trang LichSu trước khi làm lại.")
-            self.noi(chat, f"Đã {LOAI[loai].lower()} {so_luong} x {ten_day_du(lk)}. Còn {con}.")
+            vi_tri = lk["ma"] or "chưa ghi"
+            if lk["cu_the"]:
+                vi_tri += f", cụ thể {lk['cu_the']}"
+            self.noi(chat, f"Đã {LOAI[loai].lower()} {so_luong} x {ten_day_du(lk)}, "
+                           f"vị trí {vi_tri}. Còn {con}.")
             if loai == "L" and con == 0:
                 self.bao_het(lk, ho_so["ten"])
 
     def bao_het(self, lk, nguoi_lay):
+        vi_tri = lk["ma"] or "chưa ghi"
+        if lk["cu_the"]:
+            vi_tri += f", cụ thể {lk['cu_the']}"
         for ma, ho_so in self.kho.nguoi_dung().items():
             if ho_so["thu_kho"]:
                 try:
-                    self.noi(ma, f"Đã hết: {ten_day_du(lk)}, vị trí {lk['ma'] or 'chưa ghi'}. "
+                    self.noi(ma, f"Đã hết: {ten_day_du(lk)}, vị trí {vi_tri}. "
                                  f"Người lấy cuối: {nguoi_lay}.")
                 except Exception as e:
                     print("Không báo được cho thủ kho:", ma, e)
