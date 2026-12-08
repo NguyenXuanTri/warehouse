@@ -92,6 +92,13 @@ def chuan_ma(s):
     return "".join(str(s).split()).upper()
 
 
+def hien_vi_tri(ma):
+    """Hiển thị loại vật chứa theo hai ký tự đầu của mã vị trí."""
+    ma = chuan_ma(ma)
+    loai = {"PA": "Thùng giấy", "PL": "Hộp nhựa"}.get(ma[:2])
+    return f"{loai} {ma}" if loai and ma else ma or "chưa ghi"
+
+
 def ma_chip_lien_quan(ma_a, ma_b):
     """True khi một mã dùng X cuối làm ký tự đại diện cho mã cụ thể cùng độ dài."""
     a, b = gon(ma_a).upper(), gon(ma_b).upper()
@@ -662,7 +669,7 @@ class Bot:
             dong.append(f"\n{ten_nguoi} (ID {ma_nguoi}):")
             for mon in cac_mon:
                 ten_mon = f"{mon['chip']} {mon['ten']}".strip() or "Không rõ linh kiện"
-                dong.append(f"- {mon['ma'] or '?'} | {ten_mon}: còn {mon['so_luong']}")
+            dong.append(f"- {mon['ma'] or '?'} | {ten_mon}: còn {mon['so_luong']}")
         tong = sum(muc["so_luong"] for muc in ds)
         dong.append(f"\nTổng: {tong} đơn vị chưa trả của {len(theo_nguoi)} người.")
         chu = "\n".join(dong)
@@ -726,7 +733,7 @@ class Bot:
         dong = [lk["ten"]]
         if lk["chip"]:
             dong.append(f"Mã chip: {lk['chip']}")
-        dong.append(f"Vị trí: {lk['ma'] or 'chưa ghi'}")
+        dong.append(f"Vị trí: {hien_vi_tri(lk['ma'])}")
         if lk["cu_the"]:
             dong.append(f"Cụ thể trong thùng: {lk['cu_the']}")
         dong.append(f"Còn: {'chưa ghi số lượng' if ton is None else ton}")
